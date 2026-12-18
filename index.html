@@ -1,0 +1,868 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<!-- Sicherheitsnetz: die Seite darf keine Verbindungen zu Servern aufbauen (fetch/XHR/WebSocket).
+     Dateien laufen ausschließlich über die direkte WebRTC-Verbindung zwischen den Geräten. -->
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>Direkt-Transfer</title>
+<style>
+  :root { color-scheme: light dark; --bg:#f5f6f8; --card:#fff; --text:#1c1e21; --muted:#6b7280; --line:#d9dce1; --accent:#2563eb; --ok:#16a34a; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#111317; --card:#1b1e24; --text:#e8eaed; --muted:#9aa1ab; --line:#2f343c; --accent:#5b8def; --ok:#34c759; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.45 -apple-system, system-ui, "Segoe UI", sans-serif; }
+  main { max-width:640px; margin:0 auto; padding:20px 16px 48px; }
+  h1 { font-size:1.5rem; margin:0 0 4px; }
+  h2 { font-size:1rem; margin:20px 0 8px; }
+  .sub, .hint { color:var(--muted); font-size:.9rem; margin:0 0 16px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:16px; }
+  [hidden] { display:none !important; }
+  button { font:inherit; padding:10px 16px; border:0; border-radius:8px; background:var(--accent); color:#fff; cursor:pointer; }
+  button.secondary { background:transparent; color:var(--accent); border:1px solid var(--line); }
+  button:disabled { opacity:.5; cursor:default; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; margin-top:8px; }
+  label.chk { display:block; margin-top:14px; color:var(--muted); font-size:.9rem; }
+  textarea { width:100%; min-height:90px; font:12px/1.3 ui-monospace, Menlo, monospace; padding:8px; border:1px solid var(--line); border-radius:8px; background:var(--bg); color:var(--text); resize:vertical; }
+  #drop { border:2px dashed var(--line); border-radius:12px; padding:36px 16px; text-align:center; color:var(--muted); cursor:pointer; }
+  #drop.over { border-color:var(--accent); color:var(--accent); background:rgba(37,99,235,.06); }
+  .list:empty::before { content:attr(data-empty); color:var(--muted); font-size:.9rem; }
+  .item { border:1px solid var(--line); border-radius:8px; padding:10px 12px; margin-bottom:8px; }
+  .item .name { font-weight:600; word-break:break-all; }
+  .item .info { color:var(--muted); font-size:.85rem; margin-top:2px; }
+  progress { width:100%; height:8px; margin-top:6px; }
+  .code { font:600 1.3rem ui-monospace, Menlo, monospace; letter-spacing:.08em; }
+  #msg { min-height:1.4em; font-size:.9rem; color:var(--muted); }
+  #msg.err { color:#dc2626; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Direkt-Transfer</h1>
+  <p class="sub">Dateien direkt von Gerät zu Gerät. Ende-zu-Ende verschlüsselt, ohne Server, ohne Speicherung, wie ein USB-Stick ohne Spuren.</p>
+  <p id="msg" role="status"></p>
+
+  <!-- Schritt 0: Rolle wählen -->
+  <section id="step-start" class="card">
+    <div class="row">
+      <button id="btn-host">Verbindung starten</button>
+      <button id="btn-join" class="secondary">Verbindung beitreten</button>
+    </div>
+    <label class="chk"><input type="checkbox" id="chk-local"> Nur im selben WLAN (ohne STUN-Server, kein Kontakt zu Dritten)</label>
+    <p class="hint">Auf Gerät A „starten“, auf Gerät B „beitreten“. Beide tauschen einmalig einen Code aus.</p>
+  </section>
+
+  <!-- Schritt 1a: Host -->
+  <section id="step-host" class="card" hidden>
+    <h2 style="margin-top:0">1. Diesen Code an Gerät B senden</h2>
+    <textarea id="host-offer" readonly></textarea>
+    <div class="row"><button class="secondary" data-copy="host-offer">Kopieren</button></div>
+    <h2>2. Antwort-Code von Gerät B hier einfügen</h2>
+    <textarea id="host-answer" placeholder="Antwort-Code einfügen"></textarea>
+    <div class="row">
+      <button id="btn-connect">Verbinden</button>
+      <button class="secondary" data-cancel>Abbrechen</button>
+    </div>
+  </section>
+
+  <!-- Schritt 1b: Gast -->
+  <section id="step-join" class="card" hidden>
+    <h2 style="margin-top:0">1. Code von Gerät A hier einfügen</h2>
+    <textarea id="join-offer" placeholder="Code einfügen"></textarea>
+    <div class="row"><button id="btn-answer">Antwort-Code erzeugen</button></div>
+    <div id="join-answer-box" hidden>
+      <h2>2. Diesen Antwort-Code an Gerät A senden</h2>
+      <textarea id="join-answer" readonly></textarea>
+      <div class="row"><button class="secondary" data-copy="join-answer">Kopieren</button></div>
+      <p class="hint">Sobald Gerät A den Code eingefügt hat, verbindet sich alles automatisch.</p>
+    </div>
+    <div class="row"><button class="secondary" data-cancel>Abbrechen</button></div>
+  </section>
+
+  <!-- Schritt 2: verbunden -->
+  <section id="step-connected" hidden>
+    <div class="card">
+      <strong style="color:var(--ok)">● Verbunden</strong> (Ende-zu-Ende verschlüsselt)
+      <p class="hint" style="margin:6px 0 0">Sicherheitscode, auf beiden Geräten muss er identisch sein:</p>
+      <div class="code" id="safety">…</div>
+      <p class="hint" id="mode-hint" style="margin:8px 0 0"></p>
+    </div>
+
+    <div id="drop" tabindex="0" role="button">Dateien hierher ziehen oder tippen zum Auswählen</div>
+    <input type="file" id="file-input" multiple hidden>
+
+    <h2>Gesendet</h2>
+    <div id="out-list" class="list" data-empty="Noch nichts gesendet."></div>
+
+    <h2>Empfangen</h2>
+    <div id="in-list" class="list" data-empty="Noch nichts empfangen."></div>
+
+    <div class="row" style="margin-top:24px"><button id="btn-disconnect" class="secondary">Trennen (Zwischenspeicher leeren)</button></div>
+  </section>
+</main>
+
+<script>
+'use strict';
+
+/* ==========================================================================
+   Konfiguration
+   ========================================================================== */
+const CONFIG = {
+  CHUNK_SIZE: 64 * 1024,        // Größe eines Datenpakets (64 KB)
+  WINDOW: 16 * 1024 * 1024,     // So viel darf der Sender ungeprüft vorausschicken (Flusskontrolle)
+  ACK_EVERY: 1024 * 1024,       // Der Empfänger quittiert nach je 1 MB, das sicher geschrieben ist
+  MEMORY_LIMIT: 1024 ** 3,      // Nur Notlösung ohne Festplatten-Zugriff: max. 1 GB je Datei
+  CLEANUP_DELAY_MS: 10 * 60 * 1000, // So lange bleibt ein Download-Link/Zwischenspeicher bestehen
+  READ_BLOCK: 1024 * 1024,      // Es wird blockweise von der Platte gelesen (1 MB)
+  BUFFER_HIGH: 4 * 1024 * 1024, // Ab hier wird das Senden pausiert (Gegendruck)
+  BUFFER_LOW: 1024 * 1024,      // Ab hier wird weitergesendet
+  ICE_WAIT_MS: 4000,            // Max. Wartezeit, bis Verbindungsadressen gesammelt sind
+  // STUN verrät nur die eigene öffentliche IP, es laufen keine Dateien darüber.
+  STUN: [{ urls: 'stun:stun.l.google.com:19302' }]
+};
+
+/* ==========================================================================
+   SignalCodec: wandelt die Verbindungsdaten in einen kurzen Text-Code um
+   (komprimiert + base64url) und zurück.
+   ========================================================================== */
+class SignalCodec {
+  static async encode(obj) {
+    let bytes = new TextEncoder().encode(JSON.stringify(obj));
+    let prefix = '0';                                  // 0 = unkomprimiert
+    if (typeof CompressionStream !== 'undefined') {
+      bytes = await SignalCodec._pipe(bytes, new CompressionStream('deflate-raw'));
+      prefix = '1';                                    // 1 = komprimiert
+    }
+    return prefix + '.' + SignalCodec._toB64(bytes);
+  }
+
+  static async decode(code) {
+    const clean = String(code).replace(/\s+/g, '');
+    const [prefix, data] = clean.split('.');
+    if (!data || (prefix !== '0' && prefix !== '1')) throw new Error('Ungültiger Code');
+    let bytes = SignalCodec._fromB64(data);
+    if (prefix === '1') bytes = await SignalCodec._pipe(bytes, new DecompressionStream('deflate-raw'));
+    return JSON.parse(new TextDecoder().decode(bytes));
+  }
+
+  static async _pipe(bytes, stream) {
+    const writer = stream.writable.getWriter();
+    writer.write(bytes).catch(() => {});
+    writer.close().catch(() => {});
+    return new Uint8Array(await new Response(stream.readable).arrayBuffer());
+  }
+
+  static _toB64(bytes) {
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  static _fromB64(text) {
+    let b64 = text.replace(/-/g, '+').replace(/_/g, '/');
+    while (b64.length % 4) b64 += '=';
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes;
+  }
+}
+
+/* ==========================================================================
+   Peer: kapselt die WebRTC-Verbindung und den Datenkanal.
+   Der Datenkanal ist per DTLS verschlüsselt (Standard bei WebRTC).
+   ========================================================================== */
+class Peer {
+  /**
+   * @param {boolean} useStun  true = STUN-Server für Verbindungen über das Internet
+   * @param {{onOpen:Function,onClose:Function,onJson:Function,onBinary:Function}} handlers
+   */
+  constructor(useStun, handlers) {
+    this.handlers = handlers;
+    this.channel = null;
+    this._closed = false;
+    this.pc = new RTCPeerConnection({ iceServers: useStun ? CONFIG.STUN : [] });
+    this.pc.onconnectionstatechange = () => {
+      if (this.pc.connectionState === 'failed') this._fireClose();
+    };
+  }
+
+  /** Gerät A: erzeugt das Angebot. */
+  async createOffer() {
+    this._bindChannel(this.pc.createDataChannel('transfer', { ordered: true }));
+    await this.pc.setLocalDescription(await this.pc.createOffer());
+    await this._waitForIce();
+    return { t: 'offer', sdp: this.pc.localDescription.sdp };
+  }
+
+  /** Gerät B: nimmt das Angebot an und erzeugt die Antwort. */
+  async acceptOffer(offer) {
+    this.pc.ondatachannel = e => this._bindChannel(e.channel);
+    await this.pc.setRemoteDescription({ type: 'offer', sdp: offer.sdp });
+    await this.pc.setLocalDescription(await this.pc.createAnswer());
+    await this._waitForIce();
+    return { t: 'answer', sdp: this.pc.localDescription.sdp };
+  }
+
+  /** Gerät A: nimmt die Antwort an, danach verbindet sich alles von selbst. */
+  async acceptAnswer(answer) {
+    await this.pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
+  }
+
+  sendJson(obj) { this.channel.send(JSON.stringify(obj)); }
+  sendBinary(view) { this.channel.send(view); }
+
+  /** Wartet, bis der Sendepuffer klein genug ist (verhindert Speicherüberlauf). */
+  async drain() {
+    while (this.channel.bufferedAmount > CONFIG.BUFFER_HIGH) {
+      if (this.channel.readyState !== 'open') throw new Error('Verbindung getrennt');
+      await new Promise(resolve => {
+        const done = () => {
+          this.channel.removeEventListener('bufferedamountlow', done);
+          this.channel.removeEventListener('close', done);
+          resolve();
+        };
+        this.channel.addEventListener('bufferedamountlow', done);
+        this.channel.addEventListener('close', done);
+      });
+    }
+  }
+
+  /**
+   * Sicherheitscode aus den beiden Zertifikat-Fingerabdrücken. Zeigen beide Geräte
+   * denselben Code, hat sich niemand in die Verbindung geschaltet.
+   */
+  async safetyCode() {
+    const fp = sdp => (/a=fingerprint:\S+\s+(\S+)/.exec(sdp) || [])[1] || '';
+    const joined = [fp(this.pc.localDescription.sdp), fp(this.pc.remoteDescription.sdp)].sort().join('|');
+    const h = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(joined)));
+    const n = (((h[0] << 24) | (h[1] << 16) | (h[2] << 8) | h[3]) >>> 0) % 100000000;
+    const s = String(n).padStart(8, '0');
+    return s.slice(0, 4) + ' ' + s.slice(4);
+  }
+
+  /** Beendet die Verbindung, ohne den onClose-Handler auszulösen. */
+  close() {
+    this._closed = true;
+    try { if (this.channel) this.channel.close(); } catch (e) { /* ignorieren */ }
+    this.pc.close();
+  }
+
+  // ---- intern ----------------------------------------------------------
+
+  _bindChannel(ch) {
+    this.channel = ch;
+    ch.binaryType = 'arraybuffer';
+    ch.bufferedAmountLowThreshold = CONFIG.BUFFER_LOW;
+    ch.onopen = () => this.handlers.onOpen();
+    ch.onclose = () => this._fireClose();
+    ch.onmessage = e => {
+      if (typeof e.data === 'string') this.handlers.onJson(JSON.parse(e.data));
+      else this.handlers.onBinary(e.data);
+    };
+  }
+
+  _fireClose() {
+    if (this._closed) return;
+    this._closed = true;
+    this.handlers.onClose();
+  }
+
+  _waitForIce() {
+    return new Promise(resolve => {
+      if (this.pc.iceGatheringState === 'complete') return resolve();
+      const timer = setTimeout(resolve, CONFIG.ICE_WAIT_MS);
+      this.pc.addEventListener('icegatheringstatechange', () => {
+        if (this.pc.iceGatheringState === 'complete') { clearTimeout(timer); resolve(); }
+      });
+    });
+  }
+}
+
+/* ==========================================================================
+   Downloader: startet den Browser-Download einer Datei bzw. eines Blobs.
+   ========================================================================== */
+class Downloader {
+  static start(blob, name) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    // Bei großen Dateien braucht der Browser lange, daher erst spät freigeben.
+    setTimeout(() => URL.revokeObjectURL(url), CONFIG.CLEANUP_DELAY_MS);
+  }
+}
+
+/* ==========================================================================
+   Speicher-Strategien („Sinks“) für eingehende Dateien.
+   Gemeinsame Schnittstelle: open() · write(buf) · finish() · download() · discard()
+   autoDone = true  → Datei ist nach finish() schon am Ziel (kein Extra-Klick nötig).
+   ========================================================================== */
+
+/** Beste Variante (Chrome/Edge am PC): schreibt direkt an den vom Nutzer gewählten Ort.
+ *  Kein Arbeitsspeicher, kein Zwischenspeicher, beliebig große Dateien. */
+class DiskSink {
+  constructor(item) { this.item = item; this.autoDone = true; }
+  async open() {
+    // Muss direkt im Klick-Ereignis aufgerufen werden (Browser-Vorgabe).
+    const handle = await window.showSaveFilePicker({ suggestedName: this.item.name });
+    this.writable = await handle.createWritable();
+  }
+  write(buf) { return this.writable.write(buf); }
+  async finish() { await this.writable.close(); }
+  download() { /* nicht nötig */ }
+  async discard() { try { await this.writable.abort(); } catch (e) { /* ignorieren */ } }
+}
+
+/** Zwischenlösung: privater Browser-Speicher (OPFS). Wird nach dem Download gelöscht
+ *  und bei jedem Start der Seite sowie beim Trennen geleert. */
+class OpfsSink {
+  constructor(item) { this.item = item; this.autoDone = false; this.name = 'tmp-' + item.id; }
+  async open() {
+    this.root = await navigator.storage.getDirectory();
+    this.handle = await this.root.getFileHandle(this.name, { create: true });
+    this.writable = await this.handle.createWritable();
+    OpfsSink.active.add(this.name);
+  }
+  write(buf) { return this.writable.write(buf); }
+  async finish() {
+    await this.writable.close();
+    this.file = await this.handle.getFile();   // schon jetzt holen, damit der Download-Klick sofort startet
+  }
+  download() {
+    Downloader.start(this.file, this.item.name);
+    setTimeout(() => this._remove(), CONFIG.CLEANUP_DELAY_MS);
+  }
+  async discard() {
+    try { if (this.writable) await this.writable.abort(); } catch (e) { /* ignorieren */ }
+    await this._remove();
+  }
+  async _remove() {
+    try { await this.root.removeEntry(this.name); } catch (e) { /* ignorieren */ }
+    OpfsSink.active.delete(this.name);
+  }
+  /** Löscht alle Reste im privaten Speicher (außer Dateien mit laufendem Download). */
+  static async purge() {
+    try {
+      const root = await navigator.storage.getDirectory();
+      const names = [];
+      for await (const [name] of root.entries()) names.push(name);
+      for (const name of names) {
+        if (!OpfsSink.active.has(name)) await root.removeEntry(name, { recursive: true });
+      }
+    } catch (e) { /* OPFS nicht verfügbar */ }
+  }
+}
+OpfsSink.active = new Set();   // Namen der Dateien, die gerade heruntergeladen werden
+
+/** Notlösung (z. B. iPhone): Arbeitsspeicher, daher begrenzt. */
+class MemorySink {
+  constructor(item) { this.item = item; this.autoDone = false; this.chunks = []; this.blob = null; }
+  async open() { /* nichts vorzubereiten */ }
+  write(buf) { this.chunks.push(buf); }
+  async finish() { this.blob = new Blob(this.chunks, { type: this.item.mime }); this.chunks = []; }
+  download() { Downloader.start(this.blob, this.item.name); this.blob = null; }
+  async discard() { this.chunks = []; this.blob = null; }
+}
+
+/** Wählt je nach Browser die passende Speicher-Strategie. */
+class SinkFactory {
+  static mode() {
+    if (window.showSaveFilePicker) return 'disk';
+    if (navigator.storage && navigator.storage.getDirectory &&
+        typeof FileSystemFileHandle !== 'undefined' && 'createWritable' in FileSystemFileHandle.prototype) return 'opfs';
+    return 'memory';
+  }
+  static create(item) {
+    switch (SinkFactory.mode()) {
+      case 'disk': return new DiskSink(item);
+      case 'opfs': return new OpfsSink(item);
+      default:
+        if (item.size > CONFIG.MEMORY_LIMIT) throw new Error('TOO_BIG');
+        return new MemorySink(item);
+    }
+  }
+}
+
+/* ==========================================================================
+   Sender: verwaltet die Sende-Warteschlange und verschickt Dateien häppchenweise.
+   Ablauf je Datei: meta → warten auf „accept“ → Daten (mit Fenster/Quittungen) → end.
+   Nach der Bestätigung „saved“ des Empfängers wird der Eintrag gelöscht.
+   ========================================================================== */
+class Sender {
+  constructor(peer, onChange) {
+    this.peer = peer;
+    this.onChange = onChange;
+    // { id, file, size, sent, acked, state: queued|offered|sending|waiting|rejected|error }
+    this.items = [];
+    this._busy = false;
+  }
+
+  add(files) {
+    for (const file of files) {
+      this.items.push({ id: crypto.randomUUID ? crypto.randomUUID() : String(Date.now() + Math.random()),
+                        file, size: file.size, sent: 0, acked: 0, state: 'queued' });
+    }
+    this.onChange();
+    this._run();
+  }
+
+  /** Verarbeitet Rückmeldungen des Empfängers: accept · reject · ack · saved. */
+  handle(msg) {
+    const item = this.items.find(i => i.id === msg.id);
+    if (!item) return;
+    if (msg.t === 'accept') {
+      if (item.openGate) item.openGate();
+    } else if (msg.t === 'reject') {
+      item.state = 'rejected';
+      if (item.openGate) item.openGate();
+      this._wake(item);
+      setTimeout(() => { this.items = this.items.filter(i => i !== item); this.onChange(); }, 5000);
+    } else if (msg.t === 'ack') {
+      item.acked = msg.bytes;
+      this._wake(item);
+    } else if (msg.t === 'saved') {
+      this.items = this.items.filter(i => i !== item);   // Datei ist angekommen → aus der App löschen
+    }
+    this.onChange();
+  }
+
+  clear() { this.items = []; }
+
+  _wake(item) {
+    if (item.onAck) { const f = item.onAck; item.onAck = null; f(); }
+  }
+
+  async _run() {
+    if (this._busy) return;
+    this._busy = true;
+    let item;
+    while ((item = this.items.find(i => i.state === 'queued'))) {
+      try { await this._send(item); }
+      catch (e) { item.state = 'error'; this.onChange(); break; }
+    }
+    this._busy = false;
+  }
+
+  async _send(item) {
+    // 1. Anbieten und auf Annahme warten
+    item.state = 'offered';
+    item.gate = new Promise(resolve => { item.openGate = resolve; });
+    this.onChange();
+    this.peer.sendJson({ t: 'meta', id: item.id, name: item.file.name, size: item.size, mime: item.file.type });
+    await item.gate;
+    if (item.state === 'rejected') return;
+
+    // 2. Daten senden: blockweise lesen, in Paketen verschicken
+    item.state = 'sending';
+    let offset = 0;
+    while (offset < item.size) {
+      const block = await item.file.slice(offset, offset + CONFIG.READ_BLOCK).arrayBuffer();
+      for (let p = 0; p < block.byteLength; p += CONFIG.CHUNK_SIZE) {
+        await this.peer.drain();                                           // Netzwerkpuffer
+        while (item.sent - item.acked > CONFIG.WINDOW) {                   // Empfänger muss mithalten
+          if (item.state === 'rejected') return;
+          await new Promise(resolve => { item.onAck = resolve; });
+        }
+        if (item.state === 'rejected') return;
+        const len = Math.min(CONFIG.CHUNK_SIZE, block.byteLength - p);
+        this.peer.sendBinary(new Uint8Array(block, p, len));
+        item.sent = offset + p + len;
+        this.onChange();
+      }
+      offset += block.byteLength;
+    }
+
+    // 3. Abschluss
+    this.peer.sendJson({ t: 'end', id: item.id });
+    item.state = 'waiting';
+    this.onChange();
+  }
+}
+
+/* ==========================================================================
+   Receiver: nimmt Dateien an und reicht die Datenpakete an den passenden Sink
+   weiter. Nach dem Speichern bleibt nichts in der App zurück.
+   ========================================================================== */
+class Receiver {
+  /**
+   * @param {Peer} peer
+   * @param {Function} onChange  Liste hat sich geändert
+   * @param {Function} onError   (text) → Fehlermeldung anzeigen
+   */
+  constructor(peer, onChange, onError) {
+    this.peer = peer;
+    this.onChange = onChange;
+    this.onError = onError;
+    // { id, name, size, mime, received, written, lastAck, sink, queue, state: offered|receiving|ready|error }
+    this.items = [];
+    this._current = null;   // Datei, deren Daten gerade eintreffen
+  }
+
+  handleJson(msg) {
+    if (msg.t === 'meta') {
+      this.items.push({ id: msg.id, name: Receiver._safeName(msg.name), size: msg.size, mime: msg.mime || '',
+                        received: 0, written: 0, lastAck: 0, sink: null, queue: Promise.resolve(), state: 'offered' });
+    } else if (msg.t === 'end') {
+      const item = this._current;
+      if (item && item.id === msg.id) { this._current = null; this._finish(item); }
+    }
+    this.onChange();
+  }
+
+  /** Eintreffendes Datenpaket: der Reihe nach wegschreiben, danach Quittung an den Sender. */
+  handleBinary(buffer) {
+    const item = this._current;
+    if (!item || !item.sink) return;
+    item.received += buffer.byteLength;
+    item.queue = item.queue
+      .then(() => item.sink.write(buffer))
+      .then(() => {
+        item.written += buffer.byteLength;
+        if (item.written - item.lastAck >= CONFIG.ACK_EVERY) {
+          item.lastAck = item.written;
+          this.peer.sendJson({ t: 'ack', id: item.id, bytes: item.written });
+        }
+      })
+      .catch(() => this._fail(item, 'Beim Schreiben der Datei ist ein Fehler aufgetreten.'));
+    this.onChange();
+  }
+
+  /** Nutzer nimmt eine angebotene Datei an (im Klick-Ereignis, wegen des Speicherdialogs). */
+  async accept(id) {
+    const item = this.items.find(i => i.id === id && i.state === 'offered');
+    if (!item) return;
+    let sink;
+    try {
+      sink = SinkFactory.create(item);
+      await sink.open();
+    } catch (e) {
+      if (e && e.name === 'AbortError') return;                 // Speicherdialog abgebrochen → Datei bleibt angeboten
+      if (e && e.message === 'TOO_BIG') {
+        this.decline(id);
+        this.onError('Datei zu groß für diesen Browser (ca. 1 GB Limit im Arbeitsspeicher). Bitte am PC mit Chrome oder Edge empfangen.');
+      } else {
+        this.decline(id);
+        this.onError('Speicher konnte nicht vorbereitet werden.');
+      }
+      return;
+    }
+    item.sink = sink;
+    item.state = 'receiving';
+    this._current = item;
+    this.peer.sendJson({ t: 'accept', id });
+    this.onChange();
+  }
+
+  decline(id) {
+    this.items = this.items.filter(i => i.id !== id);
+    try { this.peer.sendJson({ t: 'reject', id }); } catch (e) { /* Verbindung schon weg */ }
+    this.onChange();
+  }
+
+  /** Nur nötig bei Zwischenspeicher-Varianten: Download starten, danach Datei vergessen. */
+  save(id) {
+    const item = this.items.find(i => i.id === id && i.state === 'ready');
+    if (!item) return;
+    item.sink.download();
+    this._complete(item);
+  }
+
+  /** Verwirft alles (beim Trennen). */
+  clear() {
+    for (const item of this.items) { if (item.sink) item.sink.discard(); }
+    this.items = [];
+    this._current = null;
+  }
+
+  async _finish(item) {
+    try {
+      await item.queue;
+      await item.sink.finish();
+      if (item.sink.autoDone) this._complete(item);
+      else { item.state = 'ready'; this.onChange(); }
+    } catch (e) {
+      this._fail(item, 'Die Datei konnte nicht abgeschlossen werden.');
+    }
+  }
+
+  /** Datei ist fertig → aus der Liste löschen und dem Sender Bescheid geben. */
+  _complete(item) {
+    this.items = this.items.filter(i => i !== item);
+    try { this.peer.sendJson({ t: 'saved', id: item.id }); } catch (e) { /* Verbindung schon weg */ }
+    this.onChange();
+  }
+
+  _fail(item, text) {
+    if (item.state === 'error') return;
+    item.state = 'error';
+    if (item.sink) item.sink.discard();
+    try { this.peer.sendJson({ t: 'reject', id: item.id }); } catch (e) { /* ignorieren */ }
+    this.onError(text);
+    setTimeout(() => { this.items = this.items.filter(i => i !== item); this.onChange(); }, 5000);
+    this.onChange();
+  }
+
+  static _safeName(name) {
+    return String(name || 'datei').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').slice(0, 200);
+  }
+}
+
+/* ==========================================================================
+   ListView: aktualisiert Listeneinträge an Ort und Stelle (kein Neuaufbau),
+   damit Buttons während des Fortschritts klickbar bleiben.
+   ========================================================================== */
+class ListView {
+  constructor(container, build, update) {
+    this.container = container;
+    this.build = build;     // item → row  ({ root, ...Elemente })
+    this.update = update;   // (row, item) → void
+    this.rows = new Map();
+  }
+
+  sync(items) {
+    const ids = new Set(items.map(i => i.id));
+    for (const [id, row] of this.rows) {
+      if (!ids.has(id)) { row.root.remove(); this.rows.delete(id); }
+    }
+    for (const item of items) {
+      let row = this.rows.get(item.id);
+      if (!row) {
+        row = this.build(item);
+        this.rows.set(item.id, row);
+        this.container.appendChild(row.root);
+      }
+      this.update(row, item);
+    }
+  }
+}
+
+/* ==========================================================================
+   UI: alles rund um das Dokument (Anzeige, Klicks, Drag and drop).
+   ========================================================================== */
+class UI {
+  constructor() {
+    this.$ = id => document.getElementById(id);
+    // Rückruf-Funktionen, die die App setzt
+    this.onHost = this.onConnect = this.onJoin = this.onFiles = this.onSave = this.onAccept = this.onDecline = this.onDisconnect = () => {};
+
+    this.outList = new ListView(this.$('out-list'), i => this._buildRow(i, false), (r, i) => this._updateOut(r, i));
+    this.inList = new ListView(this.$('in-list'), i => this._buildRow(i, true), (r, i) => this._updateIn(r, i));
+    this._raf = null;
+    this._bind();
+  }
+
+  useStun() { return !this.$('chk-local').checked; }
+
+  /** Zeigt genau einen der Schritte an. */
+  showStep(name, message) {
+    for (const s of ['start', 'host', 'join', 'connected']) this.$('step-' + s).hidden = (s !== name);
+    if (name === 'start') {
+      for (const id of ['host-offer', 'host-answer', 'join-offer', 'join-answer']) this.$(id).value = '';
+      this.$('join-answer-box').hidden = true;
+      this.outList.sync([]); this.inList.sync([]);
+    }
+    this.message(message || '');
+  }
+
+  message(text, isError) {
+    const el = this.$('msg');
+    el.textContent = text;
+    el.className = isError ? 'err' : '';
+  }
+
+  showHostCode(code) { this.$('host-offer').value = code; this.showStep('host'); }
+  showJoinAnswer(code) { this.$('join-answer').value = code; this.$('join-answer-box').hidden = false; }
+  showConnected(safety) {
+    const hints = {
+      disk: 'Empfang: Dateien werden direkt auf die Festplatte geschrieben, ohne Zwischenspeicher und ohne Größenlimit.',
+      opfs: 'Empfang: Zwischenspeicher im Browser, wird nach dem Speichern wieder gelöscht.',
+      memory: 'Empfang: nur im Arbeitsspeicher, max. ca. 1 GB je Datei. Für größere Dateien am PC mit Chrome oder Edge empfangen.'
+    };
+    this.$('safety').textContent = safety;
+    this.$('mode-hint').textContent = hints[SinkFactory.mode()];
+    this.showStep('connected');
+  }
+
+  /** Listen neu zeichnen (gebündelt, max. einmal pro Bild). */
+  renderLists(outItems, inItems) {
+    if (this._raf) return;
+    this._raf = requestAnimationFrame(() => {
+      this._raf = null;
+      this.outList.sync(outItems);
+      this.inList.sync(inItems);
+    });
+  }
+
+  // ---- intern ----------------------------------------------------------
+
+  _bind() {
+    this.$('btn-host').onclick = () => this.onHost();
+    this.$('btn-join').onclick = () => this.showStep('join');
+    this.$('btn-connect').onclick = () => this.onConnect(this.$('host-answer').value);
+    this.$('btn-answer').onclick = () => this.onJoin(this.$('join-offer').value);
+    this.$('btn-disconnect').onclick = () => this.onDisconnect();
+    document.querySelectorAll('[data-cancel]').forEach(b => b.onclick = () => this.onDisconnect());
+    document.querySelectorAll('[data-copy]').forEach(b => b.onclick = () => this._copy(b));
+
+    // Drag and drop + Dateiauswahl
+    const drop = this.$('drop'), input = this.$('file-input');
+    ['dragenter', 'dragover'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add('over'); }));
+    ['dragleave', 'drop'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove('over'); }));
+    drop.addEventListener('drop', e => this.onFiles(Array.from(e.dataTransfer.files)));
+    drop.addEventListener('click', () => input.click());
+    drop.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') input.click(); });
+    input.addEventListener('change', () => { this.onFiles(Array.from(input.files)); input.value = ''; });
+    // Verhindert, dass der Browser eine daneben fallengelassene Datei öffnet
+    for (const ev of ['dragover', 'drop']) window.addEventListener(ev, e => e.preventDefault());
+  }
+
+  async _copy(button) {
+    const area = this.$(button.dataset.copy);
+    try { await navigator.clipboard.writeText(area.value); }
+    catch (e) { area.select(); document.execCommand('copy'); }
+    const old = button.textContent;
+    button.textContent = 'Kopiert ✓';
+    setTimeout(() => button.textContent = old, 1500);
+  }
+
+  _buildRow(item, incoming) {
+    const root = document.createElement('div'); root.className = 'item';
+    const name = document.createElement('div'); name.className = 'name';
+    const info = document.createElement('div'); info.className = 'info';
+    const bar = document.createElement('progress'); bar.max = 1;
+    root.append(name, info, bar);
+    const row = { root, name, info, bar, btnBox: null, btn: null, btnNo: null, state: '' };
+    if (incoming) {
+      row.btnBox = document.createElement('div'); row.btnBox.className = 'row';
+      row.btn = document.createElement('button');
+      row.btn.onclick = () => (row.state === 'offered' ? this.onAccept(item.id) : this.onSave(item.id));
+      row.btnNo = document.createElement('button');
+      row.btnNo.className = 'secondary'; row.btnNo.textContent = 'Ablehnen';
+      row.btnNo.onclick = () => this.onDecline(item.id);
+      row.btnBox.append(row.btn, row.btnNo);
+      root.appendChild(row.btnBox);
+    }
+    return row;
+  }
+
+  _updateOut(row, item) {
+    const labels = { queued: 'Wartet …', offered: 'Wartet auf Annahme am anderen Gerät', sending: 'Wird gesendet …',
+                     waiting: 'Gesendet, wird am anderen Gerät abgeschlossen', rejected: 'Vom anderen Gerät abgelehnt', error: 'Fehler beim Senden' };
+    row.name.textContent = item.file.name;
+    row.info.textContent = UI._size(item.size) + ' · ' + labels[item.state];
+    row.bar.value = item.size ? item.acked / item.size : 1;
+    row.bar.hidden = item.state !== 'sending';
+  }
+
+  _updateIn(row, item) {
+    const labels = { offered: 'Angeboten', receiving: 'Wird empfangen …', ready: 'Bereit zum Speichern', error: 'Fehler' };
+    row.state = item.state;
+    row.name.textContent = item.name;
+    row.info.textContent = UI._size(item.size) + ' · ' + labels[item.state];
+    row.bar.value = item.size ? item.received / item.size : 1;
+    row.bar.hidden = item.state !== 'receiving';
+    row.btnBox.hidden = item.state !== 'offered' && item.state !== 'ready';
+    row.btnNo.hidden = item.state !== 'offered';
+    row.btn.textContent = item.state === 'offered'
+      ? (SinkFactory.mode() === 'disk' ? 'Annehmen und Speicherort wählen' : 'Annehmen')
+      : 'Speichern';
+  }
+
+  static _size(bytes) {
+    if (bytes < 1024) return bytes + ' B';
+    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+    if (bytes < 1024 ** 3) return (bytes / 1024 / 1024).toFixed(1) + ' MB';
+    return (bytes / 1024 ** 3).toFixed(2) + ' GB';
+  }
+}
+
+/* ==========================================================================
+   App: verbindet UI, Peer, Sender und Receiver.
+   ========================================================================== */
+class App {
+  constructor() {
+    this.ui = new UI();
+    this.peer = this.sender = this.receiver = null;
+
+    this.ui.onHost = () => this.startHost();
+    this.ui.onConnect = code => this.finishHost(code);
+    this.ui.onJoin = code => this.startJoin(code);
+    this.ui.onFiles = files => { if (this.sender) this.sender.add(files); };
+    this.ui.onSave = id => { if (this.receiver) this.receiver.save(id); };
+    this.ui.onAccept = id => { if (this.receiver) this.receiver.accept(id); };
+    this.ui.onDecline = id => { if (this.receiver) this.receiver.decline(id); };
+    this.ui.onDisconnect = () => this.reset('Getrennt. Alle Daten wurden gelöscht.');
+
+    OpfsSink.purge();                       // Reste früherer Sitzungen entfernen
+    window.addEventListener('pagehide', () => OpfsSink.purge());
+    window.addEventListener('beforeunload', e => { if (this.peer) { e.preventDefault(); e.returnValue = ''; } });
+    if (!window.RTCPeerConnection) this.ui.message('Dieser Browser unterstützt WebRTC nicht.', true);
+    this.ui.showStep('start', this.ui.$('msg').textContent);
+  }
+
+  _createPeer(useStun) {
+    this.peer = new Peer(useStun, {
+      onOpen: () => this.peer.safetyCode().then(code => this.ui.showConnected(code)),
+      onClose: () => this.reset('Verbindung getrennt. Alle Daten wurden gelöscht.'),
+      onJson: msg => (['accept', 'reject', 'ack', 'saved'].includes(msg.t) ? this.sender.handle(msg) : this.receiver.handleJson(msg)),
+      onBinary: buf => this.receiver.handleBinary(buf)
+    });
+    this.sender = new Sender(this.peer, () => this._refresh());
+    this.receiver = new Receiver(this.peer, () => this._refresh(), text => this.ui.message(text, true));
+  }
+
+  _refresh() { this.ui.renderLists(this.sender.items, this.receiver.items); }
+
+  async startHost() {
+    try {
+      this.ui.message('Code wird erzeugt …');
+      this._createPeer(this.ui.useStun());
+      const offer = await this.peer.createOffer();
+      this.ui.showHostCode(await SignalCodec.encode(offer));
+      this.ui.message('');
+    } catch (e) { this.reset('Fehler: ' + e.message, true); }
+  }
+
+  async finishHost(code) {
+    try {
+      const answer = await SignalCodec.decode(code);
+      if (answer.t !== 'answer') throw new Error('Das ist kein Antwort-Code');
+      this.ui.message('Verbinde …');
+      await this.peer.acceptAnswer(answer);
+    } catch (e) { this.ui.message('Fehler: ' + e.message, true); }
+  }
+
+  async startJoin(code) {
+    try {
+      const offer = await SignalCodec.decode(code);
+      if (offer.t !== 'offer') throw new Error('Das ist kein Start-Code');
+      this.ui.message('Antwort-Code wird erzeugt …');
+      this._createPeer(this.ui.useStun());
+      const answer = await this.peer.acceptOffer(offer);
+      this.ui.showJoinAnswer(await SignalCodec.encode(answer));
+      this.ui.message('');
+    } catch (e) { this.reset('Fehler: ' + e.message, true); }
+  }
+
+  /** Beendet alles und verwirft sämtliche Daten im Speicher. */
+  reset(message, isError) {
+    if (this.peer) this.peer.close();
+    if (this.sender) this.sender.clear();
+    if (this.receiver) this.receiver.clear();
+    this.peer = this.sender = this.receiver = null;
+    OpfsSink.purge();                       // Zwischenspeicher leeren: keine Spuren
+    this.ui.showStep('start', message);
+    if (isError) this.ui.message(message, true);
+  }
+}
+
+new App();
+</script>
+</body>
+</html>
