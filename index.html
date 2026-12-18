@@ -88,6 +88,11 @@
       <p class="hint" style="margin:6px 0 0">Sicherheitscode, auf beiden Geräten muss er identisch sein:</p>
       <div class="code" id="safety">…</div>
       <p class="hint" id="mode-hint" style="margin:8px 0 0"></p>
+      <div class="row">
+        <button class="secondary" id="btn-folder" hidden>Zielordner wählen</button>
+        <button class="secondary" id="btn-auto">Automatisch annehmen: Aus</button>
+      </div>
+      <p class="hint" id="folder-hint" style="margin:8px 0 0"></p>
     </div>
 
     <div id="drop" tabindex="0" role="button">Dateien hierher ziehen oder tippen zum Auswählen</div>
@@ -360,6 +365,33 @@ class OpfsSink {
 }
 OpfsSink.active = new Set();   // Namen der Dateien, die gerade heruntergeladen werden
 
+/** Wie DiskSink, aber in einen einmal gewählten Zielordner: kein Dialog pro Datei,
+ *  dadurch ist automatisches Annehmen möglich (Chrome/Edge am PC). */
+class DirectorySink {
+  constructor(item, directory) { this.item = item; this.directory = directory; this.autoDone = true; }
+  async open() {
+    const name = await this._freeName(this.item.name);
+    const handle = await this.directory.getFileHandle(name, { create: true });
+    this.writable = await handle.createWritable();
+  }
+  write(buf) { return this.writable.write(buf); }
+  async finish() { await this.writable.close(); }
+  download() { /* nicht nötig */ }
+  async discard() { try { await this.writable.abort(); } catch (e) { /* ignorieren */ } }
+
+  /** Überschreibt nie etwas: bei gleichem Namen wird „Name (2).ext“ verwendet. */
+  async _freeName(name) {
+    const dot = name.lastIndexOf('.');
+    const base = dot > 0 ? name.slice(0, dot) : name;
+    const ext = dot > 0 ? name.slice(dot) : '';
+    for (let n = 1; ; n++) {
+      const candidate = n === 1 ? name : base + ' (' + n + ')' + ext;
+      try { await this.directory.getFileHandle(candidate); }      // existiert schon → nächster Name
+      catch (e) { return candidate; }
+    }
+  }
+}
+
 /** Notlösung (z. B. iPhone): Arbeitsspeicher, daher begrenzt. */
 class MemorySink {
   constructor(item) { this.item = item; this.autoDone = false; this.chunks = []; this.blob = null; }
@@ -378,7 +410,8 @@ class SinkFactory {
         typeof FileSystemFileHandle !== 'undefined' && 'createWritable' in FileSystemFileHandle.prototype) return 'opfs';
     return 'memory';
   }
-  static create(item) {
+  static create(item, directory) {
+    if (directory) return new DirectorySink(item, directory);
     switch (SinkFactory.mode()) {
       case 'disk': return new DiskSink(item);
       case 'opfs': return new OpfsSink(item);
@@ -502,12 +535,23 @@ class Receiver {
     // { id, name, size, mime, received, written, lastAck, sink, queue, state: offered|receiving|ready|error }
     this.items = [];
     this._current = null;   // Datei, deren Daten gerade eintreffen
+    this.directory = null;  // einmal gewählter Zielordner (nur Chrome/Edge am PC)
+    this.autoAccept = false;
+  }
+
+  setDirectory(handle) { this.directory = handle; }
+
+  /** Automatisch annehmen: auch bereits angebotene Dateien werden sofort übernommen. */
+  setAuto(on) {
+    this.autoAccept = on;
+    if (on) this.items.filter(i => i.state === 'offered').forEach(i => this.accept(i.id));
   }
 
   handleJson(msg) {
     if (msg.t === 'meta') {
       this.items.push({ id: msg.id, name: Receiver._safeName(msg.name), size: msg.size, mime: msg.mime || '',
                         received: 0, written: 0, lastAck: 0, sink: null, queue: Promise.resolve(), state: 'offered' });
+      if (this.autoAccept) this.accept(msg.id);
     } else if (msg.t === 'end') {
       const item = this._current;
       if (item && item.id === msg.id) { this._current = null; this._finish(item); }
@@ -536,13 +580,14 @@ class Receiver {
   /** Nutzer nimmt eine angebotene Datei an (im Klick-Ereignis, wegen des Speicherdialogs). */
   async accept(id) {
     const item = this.items.find(i => i.id === id && i.state === 'offered');
-    if (!item) return;
+    if (!item || item.accepting) return;
+    item.accepting = true;                                       // verhindert doppeltes Annehmen
     let sink;
     try {
-      sink = SinkFactory.create(item);
+      sink = SinkFactory.create(item, this.directory);
       await sink.open();
     } catch (e) {
-      if (e && e.name === 'AbortError') return;                 // Speicherdialog abgebrochen → Datei bleibt angeboten
+      if (e && e.name === 'AbortError') { item.accepting = false; return; }                 // Speicherdialog abgebrochen → Datei bleibt angeboten
       if (e && e.message === 'TOO_BIG') {
         this.decline(id);
         this.onError('Datei zu groß für diesen Browser (ca. 1 GB Limit im Arbeitsspeicher). Bitte am PC mit Chrome oder Edge empfangen.');
@@ -609,7 +654,8 @@ class Receiver {
   }
 
   static _safeName(name) {
-    return String(name || 'datei').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').slice(0, 200);
+    const clean = String(name || 'datei').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').slice(0, 200);
+    return /^\.*$/.test(clean) ? 'datei' : clean;
   }
 }
 
@@ -649,7 +695,8 @@ class UI {
   constructor() {
     this.$ = id => document.getElementById(id);
     // Rückruf-Funktionen, die die App setzt
-    this.onHost = this.onConnect = this.onJoin = this.onFiles = this.onSave = this.onAccept = this.onDecline = this.onDisconnect = () => {};
+    this.onHost = this.onConnect = this.onJoin = this.onFiles = this.onSave = this.onAccept = this.onDecline = this.onPickFolder = this.onToggleAuto = this.onDisconnect = () => {};
+    this.hasFolder = false;
 
     this.outList = new ListView(this.$('out-list'), i => this._buildRow(i, false), (r, i) => this._updateOut(r, i));
     this.inList = new ListView(this.$('in-list'), i => this._buildRow(i, true), (r, i) => this._updateIn(r, i));
@@ -678,9 +725,20 @@ class UI {
 
   showHostCode(code) { this.$('host-offer').value = code; this.showStep('host'); }
   showJoinAnswer(code) { this.$('join-answer').value = code; this.$('join-answer-box').hidden = false; }
+  /** Zeigt Zielordner und Auto-Annahme-Status an. */
+  setReceiveState(folderName, auto) {
+    this.hasFolder = !!folderName;
+    this.$('btn-auto').textContent = 'Automatisch annehmen: ' + (auto ? 'An' : 'Aus');
+    this.$('btn-folder').textContent = folderName ? 'Zielordner ändern' : 'Zielordner wählen';
+    let hint = folderName ? 'Zielordner: „' + folderName + '“ (gilt für diese Verbindung)' : '';
+    if (auto && SinkFactory.mode() !== 'disk') hint += ' Hinweis: Dieser Browser verlangt für jede Datei noch einen Klick auf „Speichern“.';
+    this.$('folder-hint').textContent = hint.trim();
+  }
+
   showConnected(safety) {
+    this.setReceiveState(null, false);
     const hints = {
-      disk: 'Empfang: Dateien werden direkt auf die Festplatte geschrieben, ohne Zwischenspeicher und ohne Größenlimit.',
+      disk: 'Empfang: Dateien werden direkt auf die Festplatte geschrieben, ohne Zwischenspeicher und ohne Größenlimit. Tipp: Zielordner wählen und automatisch annehmen.',
       opfs: 'Empfang: Zwischenspeicher im Browser, wird nach dem Speichern wieder gelöscht.',
       memory: 'Empfang: nur im Arbeitsspeicher, max. ca. 1 GB je Datei. Für größere Dateien am PC mit Chrome oder Edge empfangen.'
     };
@@ -707,6 +765,9 @@ class UI {
     this.$('btn-connect').onclick = () => this.onConnect(this.$('host-answer').value);
     this.$('btn-answer').onclick = () => this.onJoin(this.$('join-offer').value);
     this.$('btn-disconnect').onclick = () => this.onDisconnect();
+    this.$('btn-folder').onclick = () => this.onPickFolder();
+    this.$('btn-auto').onclick = () => this.onToggleAuto();
+    this.$('btn-folder').hidden = !window.showDirectoryPicker;
     document.querySelectorAll('[data-cancel]').forEach(b => b.onclick = () => this.onDisconnect());
     document.querySelectorAll('[data-copy]').forEach(b => b.onclick = () => this._copy(b));
 
@@ -770,7 +831,7 @@ class UI {
     row.btnBox.hidden = item.state !== 'offered' && item.state !== 'ready';
     row.btnNo.hidden = item.state !== 'offered';
     row.btn.textContent = item.state === 'offered'
-      ? (SinkFactory.mode() === 'disk' ? 'Annehmen und Speicherort wählen' : 'Annehmen')
+      ? (SinkFactory.mode() === 'disk' && !this.hasFolder ? 'Annehmen und Speicherort wählen' : 'Annehmen')
       : 'Speichern';
   }
 
@@ -797,6 +858,8 @@ class App {
     this.ui.onSave = id => { if (this.receiver) this.receiver.save(id); };
     this.ui.onAccept = id => { if (this.receiver) this.receiver.accept(id); };
     this.ui.onDecline = id => { if (this.receiver) this.receiver.decline(id); };
+    this.ui.onPickFolder = () => this.pickFolder();
+    this.ui.onToggleAuto = () => this.toggleAuto();
     this.ui.onDisconnect = () => this.reset('Getrennt. Alle Daten wurden gelöscht.');
 
     OpfsSink.purge();                       // Reste früherer Sitzungen entfernen
@@ -818,6 +881,29 @@ class App {
   }
 
   _refresh() { this.ui.renderLists(this.sender.items, this.receiver.items); }
+
+  /** Zielordner einmal wählen (muss direkt im Klick passieren). */
+  async pickFolder() {
+    if (!this.receiver || !window.showDirectoryPicker) return;
+    try {
+      const dir = await window.showDirectoryPicker({ mode: 'readwrite' });
+      this.receiver.setDirectory(dir);
+      this.ui.setReceiveState(dir.name, this.receiver.autoAccept);
+      this._refresh();
+    } catch (e) { /* Auswahl abgebrochen */ }
+  }
+
+  /** Automatisch annehmen ein/aus. Am PC (Chrome/Edge) wird dafür zuerst ein Zielordner verlangt. */
+  async toggleAuto() {
+    const r = this.receiver;
+    if (!r) return;
+    if (!r.autoAccept && SinkFactory.mode() === 'disk' && !r.directory) {
+      await this.pickFolder();
+      if (!r.directory) return;
+    }
+    r.setAuto(!r.autoAccept);
+    this.ui.setReceiveState(r.directory ? r.directory.name : null, r.autoAccept);
+  }
 
   async startHost() {
     try {
