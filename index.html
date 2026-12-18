@@ -95,8 +95,10 @@
       <p class="hint" id="folder-hint" style="margin:8px 0 0"></p>
     </div>
 
-    <div id="drop" tabindex="0" role="button">Dateien hierher ziehen oder tippen zum Auswählen</div>
+    <div id="drop" tabindex="0" role="button">Dateien oder ganze Ordner hierher ziehen (oder tippen für Dateien)</div>
     <input type="file" id="file-input" multiple hidden>
+    <input type="file" id="folder-input" webkitdirectory multiple hidden>
+    <div class="row"><button class="secondary" id="btn-pick-folder">Ordner auswählen</button></div>
 
     <h2>Gesendet</h2>
     <div id="out-list" class="list" data-empty="Noch nichts gesendet."></div>
@@ -370,8 +372,12 @@ OpfsSink.active = new Set();   // Namen der Dateien, die gerade heruntergeladen 
 class DirectorySink {
   constructor(item, directory) { this.item = item; this.directory = directory; this.autoDone = true; }
   async open() {
-    const name = await this._freeName(this.item.name);
-    const handle = await this.directory.getFileHandle(name, { create: true });
+    // Unterordner anlegen bzw. öffnen (z. B. Fotos/2026/), letzter Teil ist der Dateiname
+    const segments = this.item.segments;
+    let target = this.directory;
+    for (const folder of segments.slice(0, -1)) target = await target.getDirectoryHandle(folder, { create: true });
+    const name = await this._freeName(target, segments[segments.length - 1]);
+    const handle = await target.getFileHandle(name, { create: true });
     this.writable = await handle.createWritable();
   }
   write(buf) { return this.writable.write(buf); }
@@ -380,13 +386,13 @@ class DirectorySink {
   async discard() { try { await this.writable.abort(); } catch (e) { /* ignorieren */ } }
 
   /** Überschreibt nie etwas: bei gleichem Namen wird „Name (2).ext“ verwendet. */
-  async _freeName(name) {
+  async _freeName(target, name) {
     const dot = name.lastIndexOf('.');
     const base = dot > 0 ? name.slice(0, dot) : name;
     const ext = dot > 0 ? name.slice(dot) : '';
     for (let n = 1; ; n++) {
       const candidate = n === 1 ? name : base + ' (' + n + ')' + ext;
-      try { await this.directory.getFileHandle(candidate); }      // existiert schon → nächster Name
+      try { await target.getFileHandle(candidate); }      // existiert schon → nächster Name
       catch (e) { return candidate; }
     }
   }
@@ -423,6 +429,49 @@ class SinkFactory {
 }
 
 /* ==========================================================================
+   FileCollector: sammelt Dateien samt Ordnerstruktur aus Drag and drop bzw.
+   Ordnerauswahl. Ergebnis: Liste von { file, path }, path z. B. „Fotos/2026/bild.jpg“.
+   (Leere Ordner werden nicht übertragen.)
+   ========================================================================== */
+class FileCollector {
+  static IGNORE = new Set(['.DS_Store', 'Thumbs.db', 'desktop.ini']);
+
+  /** Muss direkt im drop-Ereignis aufgerufen werden (danach sind die Daten ungültig). */
+  static fromDrop(dataTransfer) {
+    const entries = Array.from(dataTransfer.items || [])
+      .map(i => (i.webkitGetAsEntry ? i.webkitGetAsEntry() : null)).filter(Boolean);
+    if (!entries.length) {
+      return Promise.resolve(Array.from(dataTransfer.files).map(f => ({ file: f, path: f.name })));
+    }
+    const out = [];
+    return FileCollector._walk(entries, out).then(() => out);
+  }
+
+  static fromInput(fileList) {
+    return Array.from(fileList)
+      .filter(f => !FileCollector.IGNORE.has(f.name))
+      .map(f => ({ file: f, path: f.webkitRelativePath || f.name }));
+  }
+
+  static async _walk(entries, out) {
+    for (const entry of entries) {
+      if (entry.isFile) {
+        if (FileCollector.IGNORE.has(entry.name)) continue;
+        const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
+        out.push({ file, path: entry.fullPath.replace(/^\//, '') });
+      } else if (entry.isDirectory) {
+        const reader = entry.createReader();
+        let batch;
+        do {   // readEntries liefert Ordnerinhalt in Häppchen, bis eine leere Liste kommt
+          batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+          await FileCollector._walk(batch, out);
+        } while (batch.length);
+      }
+    }
+  }
+}
+
+/* ==========================================================================
    Sender: verwaltet die Sende-Warteschlange und verschickt Dateien häppchenweise.
    Ablauf je Datei: meta → warten auf „accept“ → Daten (mit Fenster/Quittungen) → end.
    Nach der Bestätigung „saved“ des Empfängers wird der Eintrag gelöscht.
@@ -437,9 +486,11 @@ class Sender {
   }
 
   add(files) {
-    for (const file of files) {
+    for (const entry of files) {
+      const file = entry.file || entry;          // { file, path } oder einfache Datei
+      const path = entry.path || file.name;
       this.items.push({ id: crypto.randomUUID ? crypto.randomUUID() : String(Date.now() + Math.random()),
-                        file, size: file.size, sent: 0, acked: 0, state: 'queued' });
+                        file, path, size: file.size, sent: 0, acked: 0, state: 'queued' });
     }
     this.onChange();
     this._run();
@@ -487,7 +538,7 @@ class Sender {
     item.state = 'offered';
     item.gate = new Promise(resolve => { item.openGate = resolve; });
     this.onChange();
-    this.peer.sendJson({ t: 'meta', id: item.id, name: item.file.name, size: item.size, mime: item.file.type });
+    this.peer.sendJson({ t: 'meta', id: item.id, name: item.file.name, path: item.path, size: item.size, mime: item.file.type });
     await item.gate;
     if (item.state === 'rejected') return;
 
@@ -537,6 +588,7 @@ class Receiver {
     this._current = null;   // Datei, deren Daten gerade eintreffen
     this.directory = null;  // einmal gewählter Zielordner (nur Chrome/Edge am PC)
     this.autoAccept = false;
+    this.onDirectory = null; // wird aufgerufen, wenn der Zielordner (beim Annehmen) gewählt wurde
   }
 
   setDirectory(handle) { this.directory = handle; }
@@ -549,7 +601,8 @@ class Receiver {
 
   handleJson(msg) {
     if (msg.t === 'meta') {
-      this.items.push({ id: msg.id, name: Receiver._safeName(msg.name), size: msg.size, mime: msg.mime || '',
+      const segments = Receiver._safePath(msg.path, msg.name);   // Ordner + Dateiname, bereinigt
+      this.items.push({ id: msg.id, name: segments.join(' - ').slice(0, 200), segments, size: msg.size, mime: msg.mime || '',
                         received: 0, written: 0, lastAck: 0, sink: null, queue: Promise.resolve(), state: 'offered' });
       if (this.autoAccept) this.accept(msg.id);
     } else if (msg.t === 'end') {
@@ -582,6 +635,14 @@ class Receiver {
     const item = this.items.find(i => i.id === id && i.state === 'offered');
     if (!item || item.accepting) return;
     item.accepting = true;                                       // verhindert doppeltes Annehmen
+    // Ordnerinhalte brauchen einen Zielordner, in dem die Unterordner angelegt werden.
+    // Der Dialog muss als Erstes im Klick aufgerufen werden.
+    if (item.segments.length > 1 && !this.directory && window.showDirectoryPicker) {
+      try {
+        this.directory = await window.showDirectoryPicker({ mode: 'readwrite' });
+        if (this.onDirectory) this.onDirectory(this.directory);
+      } catch (e) { item.accepting = false; return; }
+    }
     let sink;
     try {
       sink = SinkFactory.create(item, this.directory);
@@ -651,6 +712,11 @@ class Receiver {
     this.onError(text);
     setTimeout(() => { this.items = this.items.filter(i => i !== item); this.onChange(); }, 5000);
     this.onChange();
+  }
+
+  static _safePath(path, fallbackName) {
+    const parts = String(path || fallbackName || 'datei').split('/').filter(p => p !== '').slice(-20).map(p => Receiver._safeName(p));
+    return parts.length ? parts : ['datei'];
   }
 
   static _safeName(name) {
@@ -739,8 +805,8 @@ class UI {
     this.setReceiveState(null, false);
     const hints = {
       disk: 'Empfang: Dateien werden direkt auf die Festplatte geschrieben, ohne Zwischenspeicher und ohne Größenlimit. Tipp: Zielordner wählen und automatisch annehmen.',
-      opfs: 'Empfang: Zwischenspeicher im Browser, wird nach dem Speichern wieder gelöscht.',
-      memory: 'Empfang: nur im Arbeitsspeicher, max. ca. 1 GB je Datei. Für größere Dateien am PC mit Chrome oder Edge empfangen.'
+      opfs: 'Empfang: Zwischenspeicher im Browser, wird nach dem Speichern wieder gelöscht. Ordner kommen als einzelne Dateien an (Ordnername im Dateinamen).',
+      memory: 'Empfang: nur im Arbeitsspeicher, max. ca. 1 GB je Datei. Für größere Dateien am PC mit Chrome oder Edge empfangen. Ordner kommen als einzelne Dateien an (Ordnername im Dateinamen).'
     };
     this.$('safety').textContent = safety;
     this.$('mode-hint').textContent = hints[SinkFactory.mode()];
@@ -775,10 +841,13 @@ class UI {
     const drop = this.$('drop'), input = this.$('file-input');
     ['dragenter', 'dragover'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add('over'); }));
     ['dragleave', 'drop'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove('over'); }));
-    drop.addEventListener('drop', e => this.onFiles(Array.from(e.dataTransfer.files)));
+    drop.addEventListener('drop', e => { FileCollector.fromDrop(e.dataTransfer).then(list => this.onFiles(list)); });
     drop.addEventListener('click', () => input.click());
     drop.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') input.click(); });
-    input.addEventListener('change', () => { this.onFiles(Array.from(input.files)); input.value = ''; });
+    input.addEventListener('change', () => { this.onFiles(FileCollector.fromInput(input.files)); input.value = ''; });
+    const folderInput = this.$('folder-input');
+    this.$('btn-pick-folder').onclick = () => folderInput.click();
+    folderInput.addEventListener('change', () => { this.onFiles(FileCollector.fromInput(folderInput.files)); folderInput.value = ''; });
     // Verhindert, dass der Browser eine daneben fallengelassene Datei öffnet
     for (const ev of ['dragover', 'drop']) window.addEventListener(ev, e => e.preventDefault());
   }
@@ -815,7 +884,7 @@ class UI {
   _updateOut(row, item) {
     const labels = { queued: 'Wartet …', offered: 'Wartet auf Annahme am anderen Gerät', sending: 'Wird gesendet …',
                      waiting: 'Gesendet, wird am anderen Gerät abgeschlossen', rejected: 'Vom anderen Gerät abgelehnt', error: 'Fehler beim Senden' };
-    row.name.textContent = item.file.name;
+    row.name.textContent = item.path;
     row.info.textContent = UI._size(item.size) + ' · ' + labels[item.state];
     row.bar.value = item.size ? item.acked / item.size : 1;
     row.bar.hidden = item.state !== 'sending';
@@ -824,7 +893,7 @@ class UI {
   _updateIn(row, item) {
     const labels = { offered: 'Angeboten', receiving: 'Wird empfangen …', ready: 'Bereit zum Speichern', error: 'Fehler' };
     row.state = item.state;
-    row.name.textContent = item.name;
+    row.name.textContent = item.segments.join('/');
     row.info.textContent = UI._size(item.size) + ' · ' + labels[item.state];
     row.bar.value = item.size ? item.received / item.size : 1;
     row.bar.hidden = item.state !== 'receiving';
@@ -878,6 +947,7 @@ class App {
     });
     this.sender = new Sender(this.peer, () => this._refresh());
     this.receiver = new Receiver(this.peer, () => this._refresh(), text => this.ui.message(text, true));
+    this.receiver.onDirectory = dir => this.ui.setReceiveState(dir.name, this.receiver.autoAccept);
   }
 
   _refresh() { this.ui.renderLists(this.sender.items, this.receiver.items); }
